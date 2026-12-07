@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: Aurinara ECS services, internal load balancer, roles, and disposable runner tasks.
 
 Parameters:
-  Environment: {Type: String, AllowedValues: [staging, production]}
+  Environment: {Type: String, AllowedValues: [staging]}
   DeploymentProfile: {Type: String, AllowedValues: [standard, budget], Default: standard}
   VpcId: {Type: AWS::EC2::VPC::Id}
   AppSubnetIds: {Type: List<AWS::EC2::Subnet::Id>}

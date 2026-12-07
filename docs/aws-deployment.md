@@ -1,5 +1,14 @@
 # AWS deployment and operations
 
+## EC2 demo releases
+
+Run **Deploy EC2 demo** from the default branch in GitHub Actions. The production environment approval precedes the x86 image build and security scan. The workflow sends the image digest to the existing EC2 demo host through Systems Manager, builds and publishes the frontend, and checks the public site.
+
+Release dependent changes in this order: Platform, Aurinara, then EDC. The EC2 host serializes application deployments. Each release backs up the local PostgreSQL database before migrating it. A failed migration stops the rollout. Review the Systems Manager command before retrying a failed release.
+
+The older ECS and RDS environment templates below are for staging reference. The retired production resources are protected by the demo deployment IAM policy. CloudFormation outputs for the existing public frontends and Cognito are read during releases.
+
+
 ## Scope
 
 This runbook covers the CloudFormation deployment in `us-east-1`. Staging and

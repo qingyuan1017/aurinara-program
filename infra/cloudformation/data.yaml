@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: Aurinara encrypted PostgreSQL, S3, EFS, secrets, queue, and backup resources.
 
 Parameters:
-  Environment: {Type: String, AllowedValues: [staging, production]}
+  Environment: {Type: String, AllowedValues: [staging]}
   DataSubnetIds: {Type: List<AWS::EC2::Subnet::Id>}
   DatabaseSecurityGroupId: {Type: AWS::EC2::SecurityGroup::Id}
   EfsSecurityGroupId: {Type: AWS::EC2::SecurityGroup::Id}
