@@ -86,9 +86,15 @@ jobs:
           severity: CRITICAL,HIGH
           exit-code: '1'
           ignore-unfixed: true
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.13'}
+      - uses: astral-sh/setup-uv@v5
+        with: {version: '0.13.4'}
       - name: Build frontend
         working-directory: frontend
         env:
+          UV_LOCKED: 'true'
+          UV_NO_DEV: 'true'
           VITE_API_BASE_URL: https://nara.aurinara.com
           VITE_PLATFORM_API_BASE_URL: ${{ steps.site.outputs.platform }}
           VITE_OIDC_AUTHORITY: ${{ steps.site.outputs.authority }}
