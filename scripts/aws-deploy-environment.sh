@@ -3,6 +3,10 @@ set -euo pipefail
 
 stack_name=${1:?usage: aws-deploy-environment.sh STACK_NAME ENVIRONMENT VPC_CIDR DB_CLASS}
 environment=${2:?missing environment}
+if [[ "$environment" != staging || "$stack_name" != aurinara-staging ]]; then
+  echo 'The legacy ECS/RDS templates are restricted to the staging stack. Use the EC2 demo workflow for production.' >&2
+  exit 2
+fi
 vpc_cidr=${3:?missing VPC CIDR}
 database_class=${4:?missing database class}
 deployment_profile=${DEPLOYMENT_PROFILE:-standard}

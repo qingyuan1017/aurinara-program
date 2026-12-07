@@ -4,7 +4,7 @@ Description: Aurinara environment parent stack. Package this template before dep
 Parameters:
   Environment:
     Type: String
-    AllowedValues: [staging, production]
+    AllowedValues: [staging]
   DeploymentProfile:
     Type: String
     AllowedValues: [standard, budget]

@@ -1,184 +1,142 @@
-name: aws-deploy
+name: Deploy EC2 demo
 
 on:
-  push:
-    branches: [master]
   workflow_dispatch:
-    inputs:
-      deploy_staging:
-        description: Deploy the temporary staging environment before production
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
   id-token: write
-  security-events: write
+
+concurrency:
+  group: aurinara-production-delivery
+  cancel-in-progress: false
 
 env:
   AWS_REGION: us-east-1
-  BOOTSTRAP_STACK: aurinara-bootstrap
+  AWS_ACCOUNT: '730335504220'
+  IMAGE_REPOSITORY: aurinara/application
+  SITE_STACK: aurinara-production
+  SITE_URL: https://nara.aurinara.com
+  HEALTH_PATH: /health/ready
+  AUTH_PATH: /api/v1/studies
+  RELEASE_DOCUMENT: AurinaraDemoRelease-aurinara
 
 jobs:
-  build:
+  production:
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
-    environment: staging
-    outputs:
-      application_image: ${{ steps.images.outputs.application_image }}
-      python_image: ${{ steps.images.outputs.python_image }}
-      r_image: ${{ steps.images.outputs.r_image }}
+    timeout-minutes: 60
+    environment: production
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22, cache: npm, cache-dependency-path: frontend/package-lock.json}
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_DEPLOYMENT_ROLE_ARN || 'arn:aws:iam::730335504220:role/aurinara-github-deployment' }}
+          role-to-assume: arn:aws:iam::730335504220:role/aurinara-demo-aurinara-github-deployment
           aws-region: ${{ env.AWS_REGION }}
       - uses: aws-actions/amazon-ecr-login@v2
       - uses: docker/setup-buildx-action@v3
-      - name: Resolve immutable repository URIs
-        id: repositories
-        shell: bash
+      - name: Resolve existing EC2 host, SPA, and identity settings
+        id: site
         run: |
-          describe() { aws cloudformation describe-stacks --stack-name "$BOOTSTRAP_STACK" --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
-          echo "application=$(describe ApplicationRepositoryUri)" >> "$GITHUB_OUTPUT"
-          echo "python=$(describe PythonRunnerRepositoryUri)" >> "$GITHUB_OUTPUT"
-          echo "r=$(describe RRunnerRepositoryUri)" >> "$GITHUB_OUTPUT"
-      - name: Build and publish exactly once
-        shell: bash
+          output() {
+            local value
+            value=$(aws cloudformation describe-stacks --stack-name "$1" \
+              --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue | [0]" --output text)
+            [[ -n "$value" && "$value" != None ]] || { echo "Missing $2 in $1" >&2; return 1; }
+            printf '%s' "$value"
+          }
+          [[ "$(aws sts get-caller-identity --query Account --output text)" == "$AWS_ACCOUNT" ]]
+          instance=$(output aurinara-demo-host InstanceId)
+          bucket=$(output "$SITE_STACK" FrontendBucketName)
+          distribution=$(output "$SITE_STACK" CloudFrontDistributionId)
+          actual_site=$(output "$SITE_STACK" ApplicationUrl)
+          [[ "$actual_site" == "$SITE_URL" && "$instance" =~ ^i-[0-9a-f]+$ ]]
+          curl --fail --silent --show-error --max-time 15 -D "${RUNNER_TEMP}/demo-origin" -o /dev/null "$SITE_URL$HEALTH_PATH"
+          grep -iq '^x-aurinara-demo-origin: ec2' "${RUNNER_TEMP}/demo-origin"
+          printf 'authority=%s\nclient=%s\nlogout=%s\nplatform=%s\n' \
+            "$(output "$SITE_STACK" OidcAuthority)" "$(output "$SITE_STACK" SpaClientId)" \
+            "$(output "$SITE_STACK" OidcEndSessionUrl)" "$(output aurinara-platform-production PlatformUrl)" >> "$GITHUB_OUTPUT"
+          printf 'instance=%s\nbucket=%s\ndistribution=%s\n' "$instance" "$bucket" "$distribution" >> "$GITHUB_OUTPUT"
+      - name: Build or reuse immutable x86 application image
+        id: image
         run: |
-          tag="${GITHUB_SHA}"
-          docker buildx build --platform linux/arm64 --provenance=true --sbom=true --push -t "${{ steps.repositories.outputs.application }}:${tag}" .
-          docker buildx build --platform linux/arm64 --provenance=true --sbom=true --push -f runners/python/Dockerfile -t "${{ steps.repositories.outputs.python }}:${tag}" .
-          docker buildx build --platform linux/amd64 --provenance=true --sbom=true --push -f runners/r/Dockerfile -t "${{ steps.repositories.outputs.r }}:${tag}" .
-      - name: Resolve digests
-        id: images
-        shell: bash
-        run: |
-          digest() { aws ecr describe-images --repository-name "$1" --image-ids imageTag="$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text; }
-          echo "application_image=${{ steps.repositories.outputs.application }}@$(digest aurinara/application)" >> "$GITHUB_OUTPUT"
-          echo "python_image=${{ steps.repositories.outputs.python }}@$(digest aurinara/python-runner)" >> "$GITHUB_OUTPUT"
-          echo "r_image=${{ steps.repositories.outputs.r }}@$(digest aurinara/r-runner)" >> "$GITHUB_OUTPUT"
-      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        env: {TRIVY_PLATFORM: linux/arm64}
-        with: {image-ref: '${{ steps.images.outputs.application_image }}', severity: 'HIGH,CRITICAL', exit-code: '1', ignore-unfixed: true}
-      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        env: {TRIVY_PLATFORM: linux/arm64}
-        with: {image-ref: '${{ steps.images.outputs.python_image }}', severity: 'HIGH,CRITICAL', exit-code: '1', ignore-unfixed: true}
+          repo="$AWS_ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com/$IMAGE_REPOSITORY"
+          tag="demo-x86-$GITHUB_SHA"
+          digest() {
+            aws ecr describe-images --repository-name "$IMAGE_REPOSITORY" --image-ids "imageTag=$tag" \
+              --query 'imageDetails[0].imageDigest' --output text
+          }
+          if ! resolved=$(digest 2>"$RUNNER_TEMP/ecr-lookup"); then
+            grep -q ImageNotFoundException "$RUNNER_TEMP/ecr-lookup" || exit 1
+            docker buildx build --platform linux/amd64 --push -t "$repo:$tag" .
+            resolved=$(digest)
+          fi
+          [[ "$resolved" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'uri=%s@%s\n' "$repo" "$resolved" >> "$GITHUB_OUTPUT"
+      - uses: anchore/sbom-action@v0
+        with:
+          image: ${{ steps.image.outputs.uri }}
+          artifact-name: aurinara-demo-sbom.spdx.json
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env: {TRIVY_PLATFORM: linux/amd64}
-        with: {image-ref: '${{ steps.images.outputs.r_image }}', severity: 'HIGH,CRITICAL', exit-code: '1', ignore-unfixed: true}
-
-  staging:
-    needs: build
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy_staging }}
-    runs-on: ubuntu-latest
-    environment: staging
-    concurrency:
-      group: aurinara-staging-delivery
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: {python-version: '3.13'}
-      - uses: astral-sh/setup-uv@v5
-      - run: uv sync --extra dev
-      - uses: actions/setup-node@v4
-        with: {node-version: '20', cache: npm, cache-dependency-path: frontend/package-lock.json}
-      - uses: aws-actions/configure-aws-credentials@v4
-        with: {role-to-assume: "${{ vars.AWS_DEPLOYMENT_ROLE_ARN || 'arn:aws:iam::730335504220:role/aurinara-github-deployment' }}", aws-region: '${{ env.AWS_REGION }}'}
-      - name: Package nested templates
-        shell: bash
-        run: |
-          bucket=$(aws cloudformation describe-stacks --stack-name "$BOOTSTRAP_STACK" --query "Stacks[0].Outputs[?OutputKey=='TemplateBucketName'].OutputValue" --output text)
-          bash scripts/aws-package-nested-templates.sh infra/cloudformation/environment.yaml "$bucket" "templates/${GITHUB_SHA}" packaged.yaml
-      - name: Deploy reviewed staging change set
-        shell: bash
+        with:
+          image-ref: ${{ steps.image.outputs.uri }}
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+          ignore-unfixed: true
+      - name: Build frontend
+        working-directory: frontend
         env:
-          APPLICATION_IMAGE: ${{ needs.build.outputs.application_image }}
-          PYTHON_RUNNER_IMAGE: ${{ needs.build.outputs.python_image }}
-          R_RUNNER_IMAGE: ${{ needs.build.outputs.r_image }}
-          BASE_DOMAIN: ${{ vars.BASE_DOMAIN || 'aurinara.com' }}
-          DNS_PROVIDER: ${{ vars.DNS_PROVIDER || 'cloudflare' }}
-          HOSTED_ZONE_ID: ${{ vars.HOSTED_ZONE_ID }}
-          CERTIFICATE_ARN: ${{ vars.CERTIFICATE_ARN || 'arn:aws:acm:us-east-1:730335504220:certificate/57c0420d-a384-43ae-97c2-e7a6bb461b6c' }}
-          PLATFORM_STACK_NAME: aurinara-platform-staging
-          PLATFORM_AUTHORIZATION_MODE: ${{ vars.PLATFORM_AUTHORIZATION_MODE }}
-          ALARM_EMAIL: ${{ vars.ALARM_EMAIL }}
-          CLOUDFORMATION_EXECUTION_ROLE_ARN: ${{ vars.CLOUDFORMATION_EXECUTION_ROLE_ARN || 'arn:aws:iam::730335504220:role/aurinara-cloudformation-execution' }}
-          DEPLOYMENT_PROFILE: ${{ vars.DEPLOYMENT_PROFILE || 'budget' }}
-        run: bash scripts/aws-deploy-environment.sh aurinara-staging staging 10.40.0.0/16 db.t4g.small
-      - name: Configure Cloudflare DNS-only CNAME
-        if: ${{ vars.DNS_PROVIDER != 'route53' }}
-        shell: bash
+          VITE_API_BASE_URL: https://nara.aurinara.com
+          VITE_PLATFORM_API_BASE_URL: ${{ steps.site.outputs.platform }}
+          VITE_OIDC_AUTHORITY: ${{ steps.site.outputs.authority }}
+          VITE_OIDC_CLIENT_ID: ${{ steps.site.outputs.client }}
+          VITE_OIDC_REDIRECT_URI: https://nara.aurinara.com/auth/callback
+          VITE_OIDC_LOGOUT_URI: https://nara.aurinara.com/login
+          VITE_OIDC_END_SESSION_ENDPOINT: ${{ steps.site.outputs.logout }}
+          VITE_OIDC_SCOPES: openid profile email
+        run: |
+          npm ci
+          npm run build
+      - name: Deploy the image on EC2
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
-        run: bash scripts/cloudflare-upsert-dns.sh aurinara-staging
-      - name: Publish SPA and smoke test
-        shell: bash
+          DEMO_INSTANCE: ${{ steps.site.outputs.instance }}
+          DEMO_IMAGE: ${{ steps.image.outputs.uri }}
         run: |
-          export VITE_PLATFORM_API_BASE_URL=$(aws cloudformation describe-stacks --stack-name aurinara-platform-staging --query "Stacks[0].Outputs[?OutputKey=='PlatformUrl'].OutputValue" --output text)
-          bash scripts/aws-publish-frontend.sh aurinara-staging
-
-  production:
-    needs: [build, staging]
-    if: ${{ always() && needs.build.result == 'success' && (needs.staging.result == 'success' || needs.staging.result == 'skipped') }}
-    runs-on: ubuntu-latest
-    environment: production
-    concurrency:
-      group: aurinara-production-delivery
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: {python-version: '3.13'}
-      - uses: astral-sh/setup-uv@v5
-      - run: uv sync --extra dev
-      - uses: actions/setup-node@v4
-        with: {node-version: '20', cache: npm, cache-dependency-path: frontend/package-lock.json}
-      - uses: aws-actions/configure-aws-credentials@v4
-        with: {role-to-assume: "${{ vars.AWS_DEPLOYMENT_ROLE_ARN || 'arn:aws:iam::730335504220:role/aurinara-github-deployment' }}", aws-region: '${{ env.AWS_REGION }}'}
-      - name: Snapshot database before deployment
-        shell: bash
-        run: |
-          if aws rds describe-db-instances --db-instance-identifier aurinara-production >/dev/null 2>&1; then
-            snapshot="aurinara-production-${GITHUB_RUN_ID}"
-            if ! aws rds describe-db-snapshots --db-snapshot-identifier "$snapshot" >/dev/null 2>&1; then
-              aws rds create-db-snapshot --db-instance-identifier aurinara-production --db-snapshot-identifier "$snapshot"
+          parameters=$(jq -nc --arg image "$DEMO_IMAGE" '{Image:[$image],Mode:["Deploy"]}')
+          command=$(aws ssm send-command --instance-ids "$DEMO_INSTANCE" --document-name "$RELEASE_DOCUMENT" \
+            --parameters "$parameters" --query 'Command.CommandId' --output text)
+          echo "Systems Manager command $command"
+          for _ in {1..150}; do
+            if ! state=$(aws ssm get-command-invocation --instance-id "$DEMO_INSTANCE" --command-id "$command" \
+                --query Status --output text 2>"$RUNNER_TEMP/demo-release-error"); then
+              grep -q InvocationDoesNotExist "$RUNNER_TEMP/demo-release-error" || exit 1
+            else
+              case "$state" in
+                Success) exit 0 ;;
+                Pending|InProgress|Delayed) ;;
+                *) echo "EC2 deployment completed with $state" >&2; exit 1 ;;
+              esac
             fi
-            aws rds wait db-snapshot-completed --db-snapshot-identifier "$snapshot"
-          fi
-      - name: Package and deploy production change set
-        shell: bash
+            sleep 12
+          done
+          echo 'EC2 deployment is still pending. Check the Systems Manager command before retrying.' >&2
+          exit 1
+      - name: Publish frontend and verify public access
         env:
-          APPLICATION_IMAGE: ${{ needs.build.outputs.application_image }}
-          PYTHON_RUNNER_IMAGE: ${{ needs.build.outputs.python_image }}
-          R_RUNNER_IMAGE: ${{ needs.build.outputs.r_image }}
-          BASE_DOMAIN: ${{ vars.BASE_DOMAIN || 'aurinara.com' }}
-          DNS_PROVIDER: ${{ vars.DNS_PROVIDER || 'cloudflare' }}
-          HOSTED_ZONE_ID: ${{ vars.HOSTED_ZONE_ID }}
-          CERTIFICATE_ARN: ${{ vars.CERTIFICATE_ARN || 'arn:aws:acm:us-east-1:730335504220:certificate/57c0420d-a384-43ae-97c2-e7a6bb461b6c' }}
-          PLATFORM_STACK_NAME: aurinara-platform-production
-          PLATFORM_AUTHORIZATION_MODE: ${{ vars.PLATFORM_AUTHORIZATION_MODE }}
-          ALARM_EMAIL: ${{ vars.ALARM_EMAIL }}
-          CLOUDFORMATION_EXECUTION_ROLE_ARN: ${{ vars.CLOUDFORMATION_EXECUTION_ROLE_ARN || 'arn:aws:iam::730335504220:role/aurinara-cloudformation-execution' }}
-          DEPLOYMENT_PROFILE: ${{ vars.DEPLOYMENT_PROFILE || 'budget' }}
+          FRONTEND_BUCKET: ${{ steps.site.outputs.bucket }}
+          DISTRIBUTION_ID: ${{ steps.site.outputs.distribution }}
         run: |
-          bucket=$(aws cloudformation describe-stacks --stack-name "$BOOTSTRAP_STACK" --query "Stacks[0].Outputs[?OutputKey=='TemplateBucketName'].OutputValue" --output text)
-          bash scripts/aws-package-nested-templates.sh infra/cloudformation/environment.yaml "$bucket" "templates/${GITHUB_SHA}" packaged.yaml
-          bash scripts/aws-deploy-environment.sh aurinara-production production 10.60.0.0/16 db.t4g.small
-          aws cloudformation update-termination-protection --enable-termination-protection --stack-name aurinara-production
-      - name: Configure Cloudflare DNS-only CNAME
-        if: ${{ vars.DNS_PROVIDER != 'route53' }}
-        shell: bash
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
-        run: bash scripts/cloudflare-upsert-dns.sh aurinara-production
-      - name: Publish SPA and post-deployment checks
-        shell: bash
-        run: |
-          export VITE_PLATFORM_API_BASE_URL=$(aws cloudformation describe-stacks --stack-name aurinara-platform-production --query "Stacks[0].Outputs[?OutputKey=='PlatformUrl'].OutputValue" --output text)
-          bash scripts/aws-publish-frontend.sh aurinara-production
+          aws s3 sync frontend/dist "s3://$FRONTEND_BUCKET" --exclude index.html --only-show-errors
+          aws s3 cp frontend/dist/index.html "s3://$FRONTEND_BUCKET/index.html" --only-show-errors
+          invalidation=$(aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" \
+            --paths '/*' --query Invalidation.Id --output text)
+          aws cloudfront wait invalidation-completed --distribution-id "$DISTRIBUTION_ID" --id "$invalidation"
+          curl --fail --silent --show-error --retry 8 --retry-all-errors --max-time 15 \
+            -D "${RUNNER_TEMP}/demo-origin" -o /dev/null "$SITE_URL$HEALTH_PATH"
+          grep -iq '^x-aurinara-demo-origin: ec2' "${RUNNER_TEMP}/demo-origin"
+          curl --fail --silent --show-error --max-time 15 -o /dev/null "$SITE_URL/login"
+          [[ "$(curl --silent --show-error --max-time 15 -o /dev/null -w '%{http_code}' "$SITE_URL$AUTH_PATH")" == 401 ]]
 
